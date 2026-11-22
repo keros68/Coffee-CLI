@@ -61,6 +61,21 @@ assert.ok(
     .includes('C:\\Program Files\\Git\\bin\\git.exe'),
   'quoted path with spaces is captured as a whole candidate',
 );
+assert.ok(
+  paths('• 更新 /06科技创新/十大进展/AGENTS.mdAGENTS.md 固化')
+    .includes('/06科技创新/十大进展/AGENTS.md'),
+  'glued doubled basename is split out as a candidate',
+);
+assert.ok(
+  paths('14.pngE:/26工作/50孙吴项目/典型生态问题专项报告/Markdown版/图件/image13-crop-14.png）')
+    .includes('E:/26工作/50孙吴项目/典型生态问题专项报告/Markdown版/图件/image13-crop-14.png'),
+  'embedded drive-letter path glued after another filename is extracted',
+);
+assert.ok(
+  paths('（/50孙吴项目/图件/image13-crop-14.pngE:/26工作/50孙吴项目/图件/image13-crop-14.png）')
+    .includes('/50孙吴项目/图件/image13-crop-14.png'),
+  'prefix before an embedded drive-letter path is also extracted',
+);
 
 // ─── lookups ────────────────────────────────────────────────────────────────
 const cwd = 'D:\\p';

@@ -578,28 +578,19 @@ function TierTerminalImpl({
       // Required to load Unicode11Addon below (xterm 6 gates the unicode
       // provider API as proposed). No other proposed API is used.
       allowProposedApi: true,
-      // Handle OSC 8 hyperlinks (including `file:///` links emitted by CLIs
-      // like Antigravity / Claude Code). Without `allowNonHttpProtocols`,
-      // xterm silently drops `file:///` OSC 8 links while still drawing their
-      // underline, and falls back to `window.open()` for http(s) links.
+      // Handle http(s) OSC 8 hyperlinks directly via Tauri instead of xterm's
+      // default confirm() + window.open(). Keep `allowNonHttpProtocols: false`
+      // so xterm's built-in synchronous OscLinkProvider never hijacks `file://`
+      // links whose URIs may be truncated/corrupted (e.g. Go x/ansi splitting
+      // UTF-8 bytes ending in 0x9C such as "作"). Our async link provider below
+      // reads OSC 8 `file://` URIs from xterm's link service, verifies them on
+      // disk, and falls back to visible text when the URI is broken.
       linkHandler: {
-        allowNonHttpProtocols: true,
+        allowNonHttpProtocols: false,
         activate: (_event, uri) => {
           const parsed = parseOsc8Link(uri);
-          if (!parsed) return;
+          if (!parsed || parsed.localPath) return;
           commands.openUrl(parsed.target).catch(() => {});
-        },
-        hover: (_event, uri) => {
-          const parsed = parseOsc8Link(uri);
-          if (parsed?.localPath) {
-            hoveredPathRef.current = parsed.localPath;
-          }
-        },
-        leave: (_event, uri) => {
-          const parsed = parseOsc8Link(uri);
-          if (parsed?.localPath && hoveredPathRef.current === parsed.localPath) {
-            hoveredPathRef.current = null;
-          }
         },
       },
       theme: buildXtermTheme(theme, hasBg, termColorScheme, !selfRenderedCaret, isDarkTheme),
@@ -1410,44 +1401,96 @@ function TierTerminalImpl({
     });
 
     // Clickable links. URLs (http/https/file) open in the OS default browser.
-    // File paths (`src/a.ts`, `src/a.ts:42`, `D:\work\x.md`, `@refs`, and
-    // quoted or drive-letter paths with spaces) are linked only when the
-    // backend finds them on disk, relative ones against the session cwd, so a
-    // wrong guess is never underlined; click opens the file with its default
-    // app and right-click adds file actions to the menu. Soft-wrapped rows are
-    // joined into one logical line so long URLs/paths stay clickable.
+    // OSC 8 `file://` hyperlinks and plain-text file paths (`src/a.ts`,
+    // `src/a.ts:42`, `D:\work\x.md`, `@refs`, spaced/glued paths) are all
+    // verified against disk before linking: a valid OSC 8 `file://` URI links
+    // its exact cells, while a corrupted/truncated OSC 8 URI is ignored so
+    // visible path text can still be matched and clicked. Soft-wrapped and
+    // right-margin hard-wrapped rows are joined into one logical line.
     term.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
         const buf = term.buffer.active;
         const targetIdx = bufferLineNumber - 1;
         if (!buf.getLine(targetIdx)) { callback([]); return; }
-        // Expand across contiguous soft-wrapped lines (bounded to 8 rows total).
+        const coreOscService = (
+          term as unknown as {
+            _core?: { _oscLinkService?: { getLinkData?: (id: number) => { uri?: string } | undefined } };
+          }
+        )._core?._oscLinkService;
+
+        // Check whether `nextRowIdx` continues `prevRowIdx` (either xterm soft
+        // wrap `isWrapped`, or a TUI cursor-positioned hard wrap where the
+        // previous row fills to the right margin and the next row starts at
+        // column 0 with a non-space glyph).
+        const isContinuationRow = (prevRowIdx: number, nextRowIdx: number): boolean => {
+          const nextLine = buf.getLine(nextRowIdx);
+          if (!nextLine) return false;
+          if (nextLine.isWrapped) return true;
+          const prevLine = buf.getLine(prevRowIdx);
+          if (!prevLine) return false;
+          const firstChar = nextLine.getCell(0)?.getChars() ?? '';
+          if (!firstChar || /\s/.test(firstChar)) return false;
+          let lastNonEmpty = -1;
+          for (let c = prevLine.length - 1; c >= 0; c--) {
+            const ch = prevLine.getCell(c)?.getChars() ?? '';
+            if (ch && ch !== ' ') { lastNonEmpty = c; break; }
+          }
+          // Right-edge wrap: last non-space char sits at the last column (or
+          // second-to-last when a wide CJK glyph didn't fit on the last col).
+          return lastNonEmpty >= term.cols - 2;
+        };
+
+        // Expand across contiguous wrapped lines (bounded to 8 rows total).
         const MAX_WRAP_SPAN = 8;
         let startIdx = targetIdx;
-        while (startIdx > 0 && targetIdx - startIdx < MAX_WRAP_SPAN - 1 && buf.getLine(startIdx)?.isWrapped) {
+        while (startIdx > 0 && targetIdx - startIdx < MAX_WRAP_SPAN - 1 && isContinuationRow(startIdx - 1, startIdx)) {
           startIdx--;
         }
         let endIdx = targetIdx;
-        while (endIdx - startIdx < MAX_WRAP_SPAN - 1 && buf.getLine(endIdx + 1)?.isWrapped) {
+        while (endIdx - startIdx < MAX_WRAP_SPAN - 1 && isContinuationRow(endIdx, endIdx + 1)) {
           endIdx++;
         }
-        // Build the logical line text alongside JS-index → (1-based col, 1-based row) maps.
-        // Cell iteration keeps column mapping accurate across wide CJK/emoji characters
-        // and soft-wrapped line boundaries.
+
+        // Build the logical line text alongside JS-index → (1-based col, 1-based row) maps,
+        // and record contiguous OSC 8 `file://` hyperlink runs from cell extended attrs.
         let text = '';
         const startPosByStrIdx: { x: number; y: number }[] = [];
         const endPosByStrIdx: { x: number; y: number }[] = [];
+        const oscFileRuns: { startIdx: number; endIdx: number; localPath: string }[] = [];
+        let activeOscId = 0;
+        let activeOscStart = -1;
+        let activeOscLocalPath: string | null = null;
+        const flushOscRun = () => {
+          if (activeOscLocalPath && activeOscStart >= 0 && text.length > activeOscStart) {
+            oscFileRuns.push({ startIdx: activeOscStart, endIdx: text.length, localPath: activeOscLocalPath });
+          }
+          activeOscId = 0;
+          activeOscStart = -1;
+          activeOscLocalPath = null;
+        };
+
         for (let rowIdx = startIdx; rowIdx <= endIdx; rowIdx++) {
           const line = buf.getLine(rowIdx);
           if (!line) continue;
           const cellCount = line.length;
-          // Trim trailing empty cells on non-last wrapped rows only when they are
-          // genuinely empty; for wrapped rows, trailing cells are part of the line.
           for (let col = 0; col < cellCount; col++) {
             const cell = line.getCell(col);
             if (!cell) continue;
             const chars = cell.getChars();
             if (!chars) continue; // empty cell or the right half of a wide char
+            const urlId = (cell as unknown as { extended?: { urlId?: number } }).extended?.urlId ?? 0;
+            if (urlId !== activeOscId) {
+              flushOscRun();
+              if (urlId && coreOscService?.getLinkData) {
+                const uri = coreOscService.getLinkData(urlId)?.uri;
+                const parsed = uri ? parseOsc8Link(uri) : null;
+                if (parsed?.localPath) {
+                  activeOscId = urlId;
+                  activeOscStart = text.length;
+                  activeOscLocalPath = parsed.localPath;
+                }
+              }
+            }
             const startPos = { x: col + 1, y: rowIdx + 1 };
             const endPos = { x: col + Math.max(1, cell.getWidth()), y: rowIdx + 1 };
             for (let i = 0; i < chars.length; i++) {
@@ -1457,12 +1500,31 @@ function TierTerminalImpl({
             text += chars;
           }
         }
+        flushOscRun();
+
         const rangeOf = (index: number, length: number) => ({
           start: startPosByStrIdx[index] ?? { x: index + 1, y: bufferLineNumber },
           end: endPosByStrIdx[index + length - 1] ?? { x: index + length, y: bufferLineNumber },
         });
         const touchesLine = (range: { start: { y: number }; end: { y: number } }) =>
           range.start.y <= bufferLineNumber && range.end.y >= bufferLineNumber;
+        const makePathLink = (index: number, length: number, absolute: string): ILink | null => {
+          const range = rangeOf(index, length);
+          if (!touchesLine(range)) return null;
+          return {
+            range,
+            text: absolute,
+            decorations: { underline: true, pointerCursor: true },
+            hover: () => { hoveredPathRef.current = absolute; },
+            leave: () => {
+              if (hoveredPathRef.current === absolute) hoveredPathRef.current = null;
+            },
+            activate: () => {
+              commands.openUrl(absolute).catch(() => {});
+            },
+          };
+        };
+
         const links: ILink[] = [];
         const urlSpans: [number, number][] = [];
         let m;
@@ -1480,37 +1542,70 @@ function TierTerminalImpl({
             },
           });
         }
+
         const candidates = findPathCandidates(text).filter(c =>
           !urlSpans.some(([a, b]) => c.index < b && c.index + c.length > a));
-        if (!candidates.length) { callback(links); return; }
-        resolvePathCandidates(folderPathRef.current, candidates.map(c => c.path)).then(resolved => {
-          // Prefer the longest existing path when candidates overlap (e.g. a
-          // full spaced path vs one of its space-split tokens).
+        const lookupPaths = [
+          ...oscFileRuns.map(r => r.localPath),
+          ...candidates.map(c => c.path),
+        ];
+        if (!lookupPaths.length) { callback(links); return; }
+
+        resolvePathCandidates(folderPathRef.current, lookupPaths).then(resolved => {
+          const acceptedSpans: [number, number, string][] = [];
+          const overlaps = (start: number, end: number) =>
+            acceptedSpans.some(([a, b]) => start < b && end > a);
+
+          // 1. Disk-verified OSC 8 `file://` hyperlinks take priority (they
+          //    can have arbitrary display labels or spaces in paths). Broken /
+          //    truncated OSC 8 URIs resolve to null and are skipped cleanly.
+          const brokenOscRuns: typeof oscFileRuns = [];
+          oscFileRuns.forEach((run, i) => {
+            const absolute = resolved[i];
+            if (!absolute) {
+              brokenOscRuns.push(run);
+              return;
+            }
+            if (overlaps(run.startIdx, run.endIdx)) return;
+            acceptedSpans.push([run.startIdx, run.endIdx, absolute]);
+            const link = makePathLink(run.startIdx, run.endIdx - run.startIdx, absolute);
+            if (link) links.push(link);
+          });
+
+          // 2. Plain-text path candidates (prefer longest existing path when
+          //    candidates overlap, e.g. a spaced path vs one of its tokens).
+          const offset = oscFileRuns.length;
           const resolvedHits = candidates
-            .map((c, i) => ({ c, absolute: resolved[i] }))
+            .map((c, i) => ({ c, absolute: resolved[offset + i] }))
             .filter((item): item is { c: typeof candidates[number]; absolute: string } => !!item.absolute)
             .sort((a, b) => b.c.length - a.c.length || a.c.index - b.c.index);
-          const acceptedSpans: [number, number][] = [];
           for (const { c, absolute } of resolvedHits) {
             const start = c.index;
             const end = c.index + c.length;
-            if (acceptedSpans.some(([a, b]) => start < b && end > a)) continue;
-            acceptedSpans.push([start, end]);
-            const range = rangeOf(c.index, c.length);
-            if (!touchesLine(range)) continue;
-            links.push({
-              range,
-              text: absolute,
-              decorations: { underline: true, pointerCursor: true },
-              hover: () => { hoveredPathRef.current = absolute; },
-              leave: () => {
-                if (hoveredPathRef.current === absolute) hoveredPathRef.current = null;
-              },
-              activate: () => {
-                commands.openUrl(absolute).catch(() => {});
-              },
-            });
+            if (overlaps(start, end)) continue;
+            acceptedSpans.push([start, end, absolute]);
+            const link = makePathLink(start, c.length, absolute);
+            if (link) links.push(link);
           }
+
+          // 3. Repair glued broken OSC 8 labels (e.g. `/dir/AGENTS.mdAGENTS.md`
+          //    where the leaked suffix immediately precedes the short label and
+          //    already resolved to a real file with the same basename).
+          for (const run of brokenOscRuns) {
+            if (overlaps(run.startIdx, run.endIdx)) continue;
+            const label = text.slice(run.startIdx, run.endIdx).trim();
+            if (!label) continue;
+            const adjacent = acceptedSpans.find(([, b, abs]) => {
+              if (b !== run.startIdx) return false;
+              const base = abs.replace(/\\/g, '/').split('/').pop() ?? '';
+              return base.toLowerCase() === label.toLowerCase();
+            });
+            if (!adjacent) continue;
+            acceptedSpans.push([run.startIdx, run.endIdx, adjacent[2]]);
+            const link = makePathLink(run.startIdx, run.endIdx - run.startIdx, adjacent[2]);
+            if (link) links.push(link);
+          }
+
           callback(links);
         });
       },

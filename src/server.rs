@@ -1055,14 +1055,40 @@ fn resolve_existing_path(cwd: Option<&str>, candidate: &str) -> Option<String> {
         return None;
     }
     let path = std::path::Path::new(candidate);
+    let cwd_non_empty = cwd.filter(|c| !c.is_empty());
     let joined = if path.is_absolute() {
         path.to_path_buf()
+    } else if let Some(base) = cwd_non_empty {
+        std::path::Path::new(base).join(path)
     } else {
-        std::path::Path::new(cwd.filter(|c| !c.is_empty())?).join(path)
+        return None;
     };
     // `absolute` also folds `.` / `..` and, on Windows, turns `/` into `\`.
-    let full = std::path::absolute(&joined).ok()?;
-    full.exists().then(|| full.to_string_lossy().into_owned())
+    if let Ok(full) = std::path::absolute(&joined) {
+        if full.exists() {
+            return Some(full.to_string_lossy().into_owned());
+        }
+    }
+    // On Windows, a leading `/` (e.g. `/sub/file.md`, not a `\\server` UNC
+    // share) makes `Path::join` jump to the drive root. Fall back to resolving
+    // it relative to `cwd` so leaked or repo-rooted `/sub/file.md` links work.
+    #[cfg(target_os = "windows")]
+    if (candidate.starts_with('/') || candidate.starts_with('\\'))
+        && !candidate.starts_with("\\\\")
+        && !candidate.starts_with("//")
+    {
+        if let Some(base) = cwd_non_empty {
+            let trimmed = candidate.trim_start_matches(['/', '\\']);
+            if !trimmed.is_empty() {
+                if let Ok(full) = std::path::absolute(std::path::Path::new(base).join(trimmed)) {
+                    if full.exists() {
+                        return Some(full.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Open the native file explorer and highlight / reveal the given path.
@@ -5699,8 +5725,17 @@ fn open_url(url: String) -> Result<(), String> {
     let url = normalize_open_target(&url)?;
     #[cfg(target_os = "windows")]
     {
-        use windows::{core::{w, PCWSTR}, Win32::{Foundation::HWND,
-            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL}}};
+        use windows::{
+            core::{w, PCWSTR},
+            Win32::{
+                Foundation::HWND,
+                System::Ole::{OleInitialize, OleUninitialize},
+                UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            },
+        };
+        // Initialize STA COM for the duration of ShellExecuteW on Tokio worker
+        // threads so UWP/MSIX handlers (e.g. Photos for .png) activate reliably.
+        let ole_inited = unsafe { OleInitialize(None).is_ok() };
         // Pass the entire URL/path as data to the native association handler.
         // cmd /C start would interpret &, pipes and other shell syntax in it.
         let target: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
@@ -5708,6 +5743,9 @@ fn open_url(url: String) -> Result<(), String> {
             ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()),
                 PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
         };
+        if ole_inited {
+            unsafe { OleUninitialize() };
+        }
         if result.0 as isize <= 32 {
             return Err(format!("Failed to open URL or file (Windows error {})", result.0 as isize));
         }
@@ -6336,6 +6374,8 @@ mod tests {
 
         assert_eq!(resolve_existing_path(Some(&cwd), "src/草稿.md").as_deref(), Some(expected.as_str()));
         assert_eq!(resolve_existing_path(Some(&cwd), "./src/../src/草稿.md").as_deref(), Some(expected.as_str()));
+        #[cfg(windows)]
+        assert_eq!(resolve_existing_path(Some(&cwd), "/src/草稿.md").as_deref(), Some(expected.as_str()));
         assert_eq!(resolve_existing_path(None, &expected).as_deref(), Some(expected.as_str()));
         assert!(resolve_existing_path(Some(&cwd), "src").is_some(), "folders count");
         assert_eq!(resolve_existing_path(Some(&cwd), "src/missing.md"), None);

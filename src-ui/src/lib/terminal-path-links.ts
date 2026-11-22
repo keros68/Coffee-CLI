@@ -4,8 +4,8 @@
 // punctuation; tokens that look like paths become candidates, and only the
 // ones the backend finds on disk are linked. The existence check is what makes
 // loose matching safe: a wrong guess is simply not underlined. Quoted/backticked
-// paths and drive-letter paths (e.g. `D:/.../Coffee CLI_3.6.6_x64-setup.exe`)
-// can also span spaces.
+// paths, drive-letter paths with spaces, and glued paths (e.g. from broken
+// OSC 8 sequences) are also extracted as candidates.
 
 import { commands } from '../tauri';
 
@@ -67,14 +67,15 @@ export function findPathCandidates(text: string): PathCandidate[] {
     push(normalizeCandidate(trimmed, m.index + 1 + trimmedLead));
   }
 
-  // 2. Unquoted Windows drive-letter paths that contain spaces
-  //    (e.g. `D:/work/.../Coffee CLI_3.6.6_x64-setup.exe`). We generate up to
-  //    MAX_SPACED_WORDS progressive extensions ending at a token with an
-  //    extension; the backend existence check discards any false guesses.
+  // 2. Windows drive-letter paths (standalone, glued after another token like
+  //    `14.pngE:/26工作/...`, or spanning spaces like `D:/.../Coffee CLI.exe`).
+  //    Skip only when immediately inside a URL scheme (`file:///E:/...`).
   DRIVE_PATH_START_RE.lastIndex = 0;
   while ((m = DRIVE_PATH_START_RE.exec(text)) !== null) {
-    // Must not sit inside a URL (`file:///D:/...`) or middle of an identifier.
-    if (m.index > 0 && /[A-Za-z0-9_:/\\]/.test(text[m.index - 1])) continue;
+    const prefix = text.slice(Math.max(0, m.index - 12), m.index);
+    if (/:\/\/\/*$/.test(prefix) || /[A-Za-z]:$/.test(prefix)) continue;
+    // Emit the non-spaced drive path itself (catches glued `14.pngE:/...`).
+    push(normalizeCandidate(m[0], m.index));
     let cursor = m.index + m[0].length;
     for (let w = 1; w <= MAX_SPACED_WORDS && cursor < text.length; w++) {
       if (text[cursor] !== ' ') break;
@@ -94,10 +95,34 @@ export function findPathCandidates(text: string): PathCandidate[] {
     }
   }
 
-  // 3. Standard single-token candidates (no spaces).
+  // 3. Standard single-token candidates (no spaces), plus splits for tokens
+  //    glued together without whitespace (e.g. `/a/b/AGENTS.mdAGENTS.md` or
+  //    `/a/b/14.pngE:/a/b/14.png` produced when a CLI's OSC 8 parser truncates
+  //    on a UTF-8 0x9C byte).
   TOKEN_RE.lastIndex = 0;
   while ((m = TOKEN_RE.exec(text)) !== null) {
-    push(normalizeCandidate(m[0], m.index));
+    const raw = m[0];
+    push(normalizeCandidate(raw, m.index));
+
+    // Prefix before an embedded drive letter (`.../14.pngE:/...` -> `.../14.png`).
+    const embeddedDrive = /[A-Za-z]:[\\/]/.exec(raw.slice(1));
+    if (embeddedDrive && !raw.includes('://')) {
+      const cut = embeddedDrive.index + 1;
+      push(normalizeCandidate(raw.slice(0, cut), m.index));
+    }
+
+    // Doubled basename (`/dir/AGENTS.mdAGENTS.md` -> `/dir/AGENTS.md`).
+    const lastSep = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+    if (lastSep >= 0) {
+      const tail = raw.slice(lastSep + 1);
+      if (tail.length >= 6 && tail.length % 2 === 0) {
+        const half = tail.length / 2;
+        const first = tail.slice(0, half);
+        if (first === tail.slice(half) && EXTENSION_RE.test(first)) {
+          push(normalizeCandidate(raw.slice(0, lastSep + 1 + half), m.index));
+        }
+      }
+    }
   }
 
   return out;
