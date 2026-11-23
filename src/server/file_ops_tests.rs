@@ -140,6 +140,16 @@ fn normalize_open_target_decodes_file_urls_and_strips_fragments() {
         normalize_open_target("https://example.com/a?x=1#top").unwrap(),
         "https://example.com/a?x=1#top"
     );
+    // Regression: multi-byte UTF-8 crossing byte index 7 (e.g. '工' at bytes 5..8
+    // in `E:\26工作\...`) must never panic when checking for a `file://` prefix.
+    assert_eq!(
+        normalize_open_target(r"E:\26工作\06科技创新\十大进展\AGENTS.md").unwrap(),
+        r"E:\26工作\06科技创新\十大进展\AGENTS.md"
+    );
+    assert_eq!(
+        normalize_open_target("中文路径/测试.txt").unwrap(),
+        "中文路径/测试.txt"
+    );
     #[cfg(windows)]
     {
         assert_eq!(

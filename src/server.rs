@@ -5712,7 +5712,7 @@ fn normalize_open_target(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.starts_with('-') || raw.contains('\0') {
         return Err("Invalid URL or file path".into());
     }
-    if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("file://") {
+    if raw.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://")) {
         let parsed = url::Url::parse(raw).map_err(|_| "Invalid file URL".to_string())?;
         let path = parsed.to_file_path().map_err(|_| "Invalid file URL path".to_string())?;
         return Ok(path.to_string_lossy().into_owned());
