@@ -26,8 +26,32 @@ const evaluate = (code, context = {}) => vm.runInNewContext(ts.transpileModule(c
 }).outputText, context);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-// Muse's Windows launcher title must not replace the selected workspace name.
+// Windows launcher titles (cmd.exe / powershell.exe) and Muse's launcher title
+// must not replace the selected workspace name or session title.
 {
+  const loadCjs = (relPath, mocks = {}) => {
+    const fileUrl = new URL(`../src/${relPath}`, import.meta.url);
+    const compiled = ts.transpileModule(fs.readFileSync(fileUrl, 'utf8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+    }).outputText;
+    const mod = { exports: {} };
+    vm.runInNewContext(compiled, {
+      module: mod,
+      exports: mod.exports,
+      require: (spec) => {
+        if (spec in mocks) return mocks[spec];
+        throw new Error(`Unexpected import: ${spec}`);
+      },
+    });
+    return mod.exports;
+  };
+  const sessionGroups = loadCjs('lib/session-groups.ts', { '../tauri': {} });
+  const { resolveTabTitle } = loadCjs('lib/tab-title.ts', {
+    '../tauri': {},
+    '../store/app-state': {},
+    './session-groups': sessionGroups,
+  });
+
   const tree = source('components/center/CenterPanel.tsx');
   let title;
   function visit(node) {
@@ -36,16 +60,23 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
     ts.forEachChild(node, visit);
   }
   visit(tree); assert.ok(title);
-  const displayedTitle = (tool, toolTitle, baseTitle = 'E300') => evaluate(title.getText(tree), {
-    session: { tool, toolTitle, folderPath: 'E:\\E300' }, baseTitle,
+  const displayedTitle = (tool, toolTitle, baseTitle = 'E300', savedSession = undefined) => evaluate(title.getText(tree), {
+    session: { tool, toolTitle, folderPath: 'E:\\E300' },
+    baseTitle,
+    savedSession,
+    renamedSessions: {},
+    autoNamedSessions: {},
+    autoNameOn: true,
+    resolveTabTitle,
   });
   for (const launcher of [String.raw`C:\WINDOWS\system32\cmd.exe`, String.raw`C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe`]) {
     assert.equal(displayedTitle('muse', launcher), 'E300', 'Muse keeps its actual workspace label');
+    assert.equal(displayedTitle('antigravity', launcher), 'E300', 'Antigravity drops Windows shell launcher titles');
   }
   assert.equal(displayedTitle('muse', undefined, 'Muse Code'), 'Muse Code');
   assert.equal(displayedTitle('claude', '  Implement feature  '), 'Implement feature', 'other tools retain native conversation titles');
   assert.equal(displayedTitle('codex', ''), 'E300');
-  console.log('OK: Muse workspace tab name and existing-tool native titles');
+  console.log('OK: Muse/Antigravity launcher filtering and existing-tool native titles');
 }
 
 // A mode switch must hide the conversation, not remove its React subtree.

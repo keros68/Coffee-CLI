@@ -27,9 +27,9 @@ import {
   deleteGroup,
   setGroupCollapsed,
   setGroupRule,
-  ensureProjectPrefix,
   type SessionGroup,
 } from '../../lib/session-groups';
+import { resolveSavedSessionTitle } from '../../lib/tab-title';
 import { getToolIcon as getRegistryToolIcon } from '../../lib/tool-icons';
 import { SessionCard, SessionSectionHeader } from './SessionCard';
 import { SessionContextMenu, type SessionCtxMenuState } from './SessionContextMenu';
@@ -294,7 +294,7 @@ export function HistoryBoard() {
       const key = `${term.tool}:${term.resumeToken}`;
       const isWorking = term.agentStatus === 'working';
       const needsAttention = term.agentStatus === 'wait_input';
-      const isActive = state.activeTerminalId === term.id && !state.previewTabActive;
+      const isActive = state.activeTerminalId === term.id && !state.diffTabActive && !state.previewTabActive;
       map.set(key, {
         tabId: term.id,
         order: order.indexOf(term.id),
@@ -331,19 +331,8 @@ export function HistoryBoard() {
   // Title on screen for one row: manual rename > auto name (`项目｜目标`) >
   // the tool's own title (prefixed with `项目｜`). Never strip the project
   // prefix — unified `项目｜目标` naming is a core convention of our fork.
-  const displayedName = (s: SavedSession) => {
-    const k = `${s.tool ?? ''}:${s.id}`;
-    const manual = renamed[k];
-    if (manual != null) return manual;
-    if (!autoNameOn) return s.name;
-    // If the CLI/hook already wrote a `模块｜目标` title directly into s.name,
-    // keep it as-is.
-    if (s.name && (s.name.includes('｜') || s.name.includes(' | '))) {
-      return s.name;
-    }
-    const generated = autoNamed[k];
-    return ensureProjectPrefix(generated ?? s.name, s);
-  };
+  const displayedName = (s: SavedSession) =>
+    resolveSavedSessionTitle(s, renamed, autoNamed, autoNameOn);
 
   // Normalize once: trim + collapse runs of whitespace + lowercase. Empty after
   // normalization means "no query → show all". Matching against projectName(cwd)
@@ -516,6 +505,7 @@ export function HistoryBoard() {
         renameValue={renameValue}
         isWorking={live?.isWorking}
         needsAttention={live?.needsAttention}
+        isOpen={Boolean(live)}
         isActive={live?.isActive}
         attentionLabel={t('session.needs_attention') || 'Waiting for you'}
         workingLabel={t('session.working') || 'Working'}

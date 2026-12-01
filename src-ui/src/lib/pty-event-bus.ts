@@ -25,7 +25,7 @@ interface OutputEventPayload { id: string; data: string; at_ms?: number; }
 interface StatusEventPayload { id: string; running: boolean; exit_code: number | null; }
 interface CwdEventPayload { id: string; cwd: string; }
 interface ExitEventPayload { id: string; exit_code: number; }
-interface TokenEventPayload { id: string; session_token: string; }
+interface TokenEventPayload { id: string; token?: string; session_token?: string; }
 
 /** `atMs` is the wall-clock millis stamped by the Rust emitter, for timing
  *  the delivery leg. Absent when the backend predates the field. */
@@ -77,7 +77,9 @@ async function ensureInit(): Promise<void> {
         exitHandlers.get(event.payload.id)?.forEach(handler => handler(event.payload.exit_code));
       }));
       registered.push(await listen<TokenEventPayload>('tier-terminal-token', (event) => {
-        tokenHandlers.get(event.payload.id)?.forEach(handler => handler(event.payload.session_token));
+        const token = event.payload.token ?? event.payload.session_token;
+        if (!token) return;
+        tokenHandlers.get(event.payload.id)?.forEach(handler => handler(token));
       }));
       globalUnlisteners = registered;
     } catch (error) {

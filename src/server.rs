@@ -1514,6 +1514,11 @@ fn tier_terminal_start_blocking(
     } else {
         (args, resume_token.filter(|t| !t.is_empty()))
     };
+    let (args, antigravity_log_path) = if tool.as_deref() == Some("antigravity") {
+        terminal::prepare_antigravity_launch(args, &session_id)
+    } else {
+        (args, None)
+    };
 
     // If a session with the same ID already exists (e.g. restart-in-place),
     // forcefully kill and remove it before spawning a fresh one.
@@ -1567,7 +1572,15 @@ fn tier_terminal_start_blocking(
         extra_env,
     ).map_err(|e| format!("Failed to spawn PTY: {}", e))?;
 
+    let initial_antigravity_token = launch_token.clone();
     if let Some(token) = launch_token {
+        if let Ok(map) = terminal_session.lock() {
+            if let Some(sess) = map.get(&session_id) {
+                if let Ok(mut t) = sess.session_token.lock() {
+                    *t = Some(token.clone());
+                }
+            }
+        }
         watch_session_token(
             app.clone(),
             terminal_session.clone(),
@@ -1575,6 +1588,23 @@ fn tier_terminal_start_blocking(
             tool_name.clone(),
             token,
         );
+    }
+
+    let expected_writer = terminal_session
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&session_id).map(|s| s.writer_lock.clone()));
+    if let Some(log_path) = antigravity_log_path {
+        if let Some(expected_writer) = expected_writer {
+            watch_antigravity_log(
+                app.clone(),
+                terminal_session.clone(),
+                session_id.clone(),
+                expected_writer,
+                log_path,
+                initial_antigravity_token,
+            );
+        }
     }
 
     // Emit the initial CWD to the frontend so the left panel can map immediately.
@@ -1629,6 +1659,82 @@ fn watch_session_token(
                 );
                 return;
             }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
+/// Tail a per-tab Antigravity CLI `--log-file` to learn the conversation UUID
+/// as soon as `agy` creates or switches conversations, then remove the temp log
+/// when the PTY session ends.
+fn watch_antigravity_log(
+    app: tauri::AppHandle,
+    terminal_session: terminal::SharedSession,
+    session_id: String,
+    expected_writer: std::sync::Arc<Mutex<Box<dyn std::io::Write + Send>>>,
+    log_path: std::path::PathBuf,
+    mut last_token: Option<String>,
+) {
+    std::thread::spawn(move || {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut last_offset: u64 = 0;
+        loop {
+            let alive = terminal_session
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&session_id).map(|s| std::sync::Arc::ptr_eq(&s.writer_lock, &expected_writer)))
+                .unwrap_or(false);
+            if !alive {
+                if std::fs::remove_file(&log_path).is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = std::fs::remove_file(&log_path);
+                }
+                return;
+            }
+
+            if let Ok(meta) = std::fs::metadata(&log_path) {
+                let len = meta.len();
+                if len < last_offset {
+                    last_offset = 0;
+                }
+                if len > last_offset {
+                    if let Ok(mut file) = std::fs::File::open(&log_path) {
+                        // Re-read a small overlap window so a log line split across
+                        // poll ticks is still matched as a whole line.
+                        let start = last_offset.saturating_sub(256);
+                        if file.seek(SeekFrom::Start(start)).is_ok() {
+                            let mut buf = Vec::new();
+                            if file.read_to_end(&mut buf).is_ok() {
+                                last_offset = start + buf.len() as u64;
+                                let text = String::from_utf8_lossy(&buf);
+                                if let Some(uuid) =
+                                    terminal::extract_latest_antigravity_conversation_id(&text)
+                                {
+                                    if last_token.as_deref() != Some(uuid.as_str()) {
+                                        last_token = Some(uuid.clone());
+                                        if let Ok(map) = terminal_session.lock() {
+                                            if let Some(sess) = map.get(&session_id) {
+                                                if let Ok(mut t) = sess.session_token.lock() {
+                                                    *t = Some(uuid.clone());
+                                                }
+                                            }
+                                        }
+                                        let _ = app.emit(
+                                            "tier-terminal-token",
+                                            terminal::SessionTokenPayload {
+                                                id: session_id.clone(),
+                                                token: uuid,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });

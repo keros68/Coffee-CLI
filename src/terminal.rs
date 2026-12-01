@@ -1144,10 +1144,17 @@ pub fn spawn(
                                 if let Ok(map) = session_for_token.lock() {
                                     if let Some(sess) = map.get(&session_id_out) {
                                         if let Ok(mut t) = sess.session_token.lock() {
-                                            *t = Some(token_str);
+                                            *t = Some(token_str.clone());
                                         }
                                     }
                                 }
+                                let _ = app_out.emit(
+                                    "tier-terminal-token",
+                                    SessionTokenPayload {
+                                        id: session_id_out.clone(),
+                                        token: token_str,
+                                    },
+                                );
                                 token_captured = true;
                             }
                         }
@@ -1253,6 +1260,80 @@ fn args_specify_pi_session(args: &[String]) -> bool {
             "--session" | "--session-id" | "--resume" | "-r" | "--continue" | "-c" | "--no-session"
         ) || arg.starts_with("--session=") || arg.starts_with("--session-id=")
     })
+}
+
+pub fn prepare_antigravity_launch(
+    mut args: Vec<String>,
+    session_id: &str,
+) -> (Vec<String>, Option<std::path::PathBuf>) {
+    if args_specify_antigravity_log_file(&args) {
+        return (args, None);
+    }
+    prune_stale_antigravity_logs();
+    let stem: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let stem = if stem.is_empty() {
+        "session".to_string()
+    } else {
+        stem
+    };
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let log_path = std::env::temp_dir().join(format!("coffee-agy-{stem}-{}.log", &nonce[..12]));
+    args.push("--log-file".to_string());
+    args.push(log_path.to_string_lossy().into_owned());
+    (args, Some(log_path))
+}
+
+fn prune_stale_antigravity_logs() {
+    static PRUNED: std::sync::Once = std::sync::Once::new();
+    PRUNED.call_once(|| {
+        let cutoff = std::time::Duration::from_secs(24 * 60 * 60);
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("coffee-agy-") || !name.ends_with(".log") {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= cutoff);
+            if stale {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
+}
+
+fn args_specify_antigravity_log_file(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--log-file" || arg.starts_with("--log-file="))
+}
+
+/// Extract the most recent interactive Antigravity conversation UUID logged by
+/// `agy`'s conversation manager (`Streaming conversation` / `Forwarding user
+/// message to conversation`). Intentionally ignores generic `Created
+/// conversation` lines so subagent conversations cannot hijack the tab's token.
+pub fn extract_latest_antigravity_conversation_id(log_text: &str) -> Option<String> {
+    static AGY_CONV_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = AGY_CONV_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?:Streaming conversation|Forwarding user message to conversation)\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        )
+        .unwrap()
+    });
+    re.captures_iter(log_text)
+        .last()
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 pub fn find_pi_session_file_by_id(session_id: &str) -> Option<std::path::PathBuf> {
@@ -1580,5 +1661,62 @@ mod tests {
             assert_eq!(args, existing);
             assert_eq!(token, None);
         }
+    }
+
+    #[test]
+    fn antigravity_launch_attaches_per_tab_log_file() {
+        let (args, log_path) = prepare_antigravity_launch(
+            vec!["--dangerously-skip-permissions".to_string()],
+            "tab-123_abc",
+        );
+        let log_path = log_path.expect("antigravity launch should assign a temp log file");
+        let (_, second_path) = prepare_antigravity_launch(Vec::new(), "tab-123_abc");
+        let second_path = second_path.expect("restarted tab should get a distinct temp log file");
+        assert_ne!(log_path, second_path);
+        assert!(log_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("coffee-agy-tab-123_abc-") && n.ends_with(".log")));
+        assert_eq!(
+            args,
+            vec![
+                "--dangerously-skip-permissions".to_string(),
+                "--log-file".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn antigravity_launch_respects_existing_log_file_flag() {
+        for existing in [
+            vec!["--log-file".to_string(), "/tmp/custom.log".to_string()],
+            vec!["--log-file=/tmp/custom.log".to_string()],
+        ] {
+            let (args, log_path) = prepare_antigravity_launch(existing.clone(), "tab-1");
+            assert_eq!(args, existing);
+            assert_eq!(log_path, None);
+        }
+    }
+
+    #[test]
+    fn antigravity_log_extracts_latest_conversation_uuid() {
+        let log = "\
+I1201 21:39:51.801810 28 server.go:2854] Starting language server process with pid 22724
+I1201 21:41:14.429827 2573 server.go:1255] Created conversation c497e25e-3481-4012-bce7-9e87c1f9ece5 (backend=BACKEND_TYPE_UNSPECIFIED)
+I1201 21:41:14.431929 2573 conversation_manager.go:1283] Streaming conversation c497e25e-3481-4012-bce7-9e87c1f9ece5
+I1201 21:42:00.000000 2573 server.go:1255] Created conversation 11111111-1111-1111-1111-111111111111 (backend=BACKEND_TYPE_UNSPECIFIED)
+I1201 21:45:00.100000 2573 conversation_manager.go:1283] Streaming conversation e92200e0-dbbc-4d0f-8699-ce455d326d5a
+";
+        assert_eq!(
+            extract_latest_antigravity_conversation_id(log).as_deref(),
+            Some("e92200e0-dbbc-4d0f-8699-ce455d326d5a")
+        );
+        assert_eq!(
+            extract_latest_antigravity_conversation_id(
+                "I1201 21:42:00.000000 2573 server.go:1255] Created conversation 11111111-1111-1111-1111-111111111111"
+            ),
+            None
+        );
     }
 }

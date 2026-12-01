@@ -11,6 +11,7 @@ const bundle = await build({
     contents: `
       export { parseOmpTerminalTitle } from './src/lib/omp-terminal-title';
       export { parseClaudeTerminalTitle } from './src/lib/claude-terminal-title';
+      export { shouldIgnoreTerminalTitle } from './src/lib/tab-title';
       export { supportsAgentStatus } from './src/store/app-state';
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),

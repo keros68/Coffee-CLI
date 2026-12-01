@@ -18,7 +18,7 @@ import { clipboardRead, clipboardWrite, clipboardReadImage } from '../../lib/cli
 import { subscribeTerminalEvents } from '../../lib/pty-event-bus';
 import { rig } from '../../lib/latency-rig';
 import * as outputScheduler from '../../lib/terminal-output-scheduler';
-import { registerTerminalFocus } from '../../lib/focus-registry';
+import { registerTerminalFocus, setImeRebindPending } from '../../lib/focus-registry';
 import { registerTabActions, getTabActions } from '../../lib/tab-actions';
 import {
   clearTerminalInteraction,
@@ -35,9 +35,11 @@ import { parseClaudeTerminalTitle } from '../../lib/claude-terminal-title';
 import { parseCodexTerminalTitle } from '../../lib/codex-terminal-title';
 import { parseOmpTerminalTitle } from '../../lib/omp-terminal-title';
 import { parseOpenCodeTerminalTitle } from '../../lib/opencode-terminal-title';
+import { shouldIgnoreTerminalTitle } from '../../lib/tab-title';
+import { prefetchHistory, refreshHistory } from '../../lib/history-cache';
 import { markNotifySoundPromptSubmitted } from '../../lib/notify-sound';
 import { supportsEnhancedTool, usesSelfRenderedCaret } from '../../lib/chat-tools';
-import { onWindowForeground } from '../../lib/window-focus-filter';
+import { onWindowBackground, onWindowForeground } from '../../lib/window-focus-filter';
 import { createTerminalSizeSync, DEFAULT_TERMINAL_GRID } from '../../lib/terminal-size-sync';
 import { UI_SCALE_CHANGED } from '../../lib/ui-scale';
 import { clearWebglDrawingBuffers } from '../../lib/terminal-ghost';
@@ -385,7 +387,7 @@ function syncAndAnchorWindowsIme(
   // OR outside the bottom rows. Claude Code (Ink) hides the real cursor
   // and parks it mid-render while the input box lives at the bottom.
   const parked = b.cursorX >= term.cols - 4 || b.cursorY < term.rows - 3;
-  if (parked && lastGoodRef.current) {
+  if ((parked || !textarea.style.left || !textarea.style.top) && lastGoodRef.current) {
     textarea.style.left = lastGoodRef.current.left;
     textarea.style.top = lastGoodRef.current.top;
   } else if (!parked && textarea.style.left && textarea.style.top) {
@@ -462,6 +464,7 @@ function TierTerminalImpl({
   const imeLastGoodRef = useRef<{ left: string; top: string } | null>(null);
   const imeRebindTimerRef = useRef<number | null>(null);
   const imeRebindRafRef = useRef<number | null>(null);
+  const imeRebindHoldingRef = useRef(false);
   const wrapRef  = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<Terminal | null>(null);
   const selectionControllerRef = useRef<TerminalSelectionController | null>(null);
@@ -1087,6 +1090,23 @@ function TierTerminalImpl({
     const forwardInput = (rawData: string) => {
       const data = stripRightClickMouse(rawData);
       if (!data) return;
+      // Windows IME double-commit guard: when WebView2 falls back to detached
+      // IMM32/insertText input (no compositionstart), xterm's _inputEvent or
+      // _keyPress forwards the committed text WITHOUT clearing textarea.value,
+      // and CompositionHelper._handleAnyTextareaChanges (scheduled from
+      // keydown 229 via setTimeout(0)) then reads the same text a second time.
+      // Consuming the already-forwarded text from textarea.value here keeps
+      // _handleAnyTextareaChanges from emitting a duplicate copy.
+      if (
+        typeof __IS_LINUX__ !== 'undefined' && !__IS_LINUX__
+        && typeof IS_WINDOWS !== 'undefined' && IS_WINDOWS
+        && !imeFrozenRef.current
+      ) {
+        const helper = termRef.current?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
+        if (helper && helper.value && helper.value.endsWith(data)) {
+          helper.value = helper.value.slice(0, -data.length);
+        }
+      }
       selectionControllerRef.current?.onUserInput(data);
       // run-agent-sentinel-test.mjs extracts this handler into a bare vm sandbox:
       // time only with what that environment provides.
@@ -1799,6 +1819,9 @@ function TierTerminalImpl({
         displayTitle = parsed.displayTitle;
         publishNativeStatus(parsed.status);
       }
+      if (displayTitle?.trim() && shouldIgnoreTerminalTitle(tool, displayTitle)) {
+        return;
+      }
       if (displayTitle !== lastTabTitle) {
         lastTabTitle = displayTitle;
         dispatch({ type: 'SET_TAB_TITLE', id: sessionId, title: displayTitle });
@@ -1906,6 +1929,19 @@ function TierTerminalImpl({
         onToken: (token) => {
           if (!mounted || !token) return;
           dispatch({ type: 'SET_TERMINAL_RESUME_TOKEN', id: sessionId, resumeToken: token });
+          // Refresh history shortly after a fresh session token lands so the
+          // top tab title and left sidebar highlight update without waiting for
+          // the 60s poll. A second refresh picks up async summary titles (e.g. agy).
+          const timers = [1200, 8000].map((delay) =>
+            window.setTimeout(() => {
+              if (!mounted) return;
+              prefetchHistory();
+              refreshHistory();
+            }, delay),
+          );
+          unlisteners.push(() => {
+            for (const timer of timers) window.clearTimeout(timer);
+          });
         },
       });
       if (mounted) unlisteners.push(unsubEvents); else { unsubEvents(); return; }
@@ -2049,6 +2085,8 @@ function TierTerminalImpl({
         window.clearTimeout(imeRebindTimerRef.current);
         imeRebindTimerRef.current = null;
       }
+      imeRebindHoldingRef.current = false;
+      setImeRebindPending(sessionId, false);
       setTerminalControlReady(sessionId, false);
       unregisterFocus();
       ro.disconnect();
@@ -2263,16 +2301,36 @@ function TierTerminalImpl({
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
 
-  // Re-anchor .xterm-helper-textarea and cycle blur→focus on Windows so
-  // WebView2 re-establishes its TSF text-store binding after tab switches,
-  // window foreground returns, or clicks (prevents IME candidate popup from
-  // detaching to screen (0,0) and double-committing in fallback mode).
-  const rebindWindowsIme = useCallback((opts?: { onlyIfTerminalOrBody?: boolean; deferFrame?: boolean }) => {
-    if (__IS_LINUX__ || !IS_WINDOWS) return;
+  const cancelWindowsImeRebind = useCallback(() => {
     if (imeRebindRafRef.current !== null) {
       cancelAnimationFrame(imeRebindRafRef.current);
       imeRebindRafRef.current = null;
     }
+    if (imeRebindTimerRef.current !== null) {
+      window.clearTimeout(imeRebindTimerRef.current);
+      imeRebindTimerRef.current = null;
+    }
+    imeRebindHoldingRef.current = false;
+    setImeRebindPending(sessionId, false);
+  }, [sessionId]);
+
+  // Re-anchor .xterm-helper-textarea and cycle blur→focus across real frame
+  // boundaries on Windows so WebView2's TSF bridge receives a genuine
+  // TEXT_AREA → NONE → TEXT_AREA transition after tab switches, window
+  // foreground returns, or clicks (prevents IME candidate popup from detaching
+  // to screen (0,0) and double-committing in IMM32 fallback mode).
+  const rebindWindowsIme = useCallback((opts?: { onlyIfTerminalOrBody?: boolean; deferFrame?: boolean }) => {
+    if (__IS_LINUX__ || !IS_WINDOWS) return;
+    // Do not interrupt an active two-frame blur hold; a second overlapping call
+    // would otherwise see document.activeElement === body and refocus early.
+    if (imeRebindHoldingRef.current) return;
+    cancelWindowsImeRebind();
+    const isOtherEditableFocused = (el: Element | null, textarea: HTMLTextAreaElement) =>
+      Boolean(
+        el
+        && el !== textarea
+        && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || (el as HTMLElement).isContentEditable),
+      );
     const run = () => {
       imeRebindRafRef.current = null;
       if (!isActiveRef.current || imeFrozenRef.current) return;
@@ -2288,33 +2346,41 @@ function TierTerminalImpl({
         if (active && active !== textarea && active !== document.body && active !== document.documentElement) {
           return;
         }
-      } else if (
-        active
-        && active !== textarea
-        && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || (active as HTMLElement).isContentEditable)
-      ) {
+      } else if (isOtherEditableFocused(active, textarea)) {
         return;
       }
 
       syncAndAnchorWindowsIme(term, textarea, imeLastGoodRef);
-      if (imeRebindTimerRef.current !== null) {
-        window.clearTimeout(imeRebindTimerRef.current);
-        imeRebindTimerRef.current = null;
+      textarea.value = '';
+
+      // If focus already left the textarea (e.g. blurred on window background),
+      // a direct post-paint focus() already sends a fresh NONE → TEXT_AREA
+      // transition to WebView2's TSF bridge.
+      if (active !== textarea) {
+        textarea.focus({ preventScroll: true });
+        return;
       }
+
+      // Otherwise hold blur across two animation frames (while pausing
+      // CenterPanel's 10ms focus enforcer) so Blink commits a frame with
+      // TextInputType::NONE before refocusing — same-tick setTimeout(0) gets
+      // coalesced by Blink and leaves Windows TSF detached.
+      imeRebindHoldingRef.current = true;
+      setImeRebindPending(sessionId, true);
       textarea.blur();
-      imeRebindTimerRef.current = window.setTimeout(() => {
-        imeRebindTimerRef.current = null;
-        if (!isActiveRef.current || imeFrozenRef.current || !textarea.isConnected) return;
-        const cur = document.activeElement;
-        if (
-          cur
-          && cur !== textarea
-          && (cur.tagName === 'INPUT' || cur.tagName === 'TEXTAREA' || (cur as HTMLElement).isContentEditable)
-        ) {
-          return;
-        }
-        textarea.focus();
-      }, 0);
+      imeRebindRafRef.current = requestAnimationFrame(() => {
+        imeRebindRafRef.current = requestAnimationFrame(() => {
+          imeRebindRafRef.current = null;
+          imeRebindHoldingRef.current = false;
+          setImeRebindPending(sessionId, false);
+          if (!isActiveRef.current || imeFrozenRef.current || !textarea.isConnected) return;
+          if (isOtherEditableFocused(document.activeElement, textarea)) return;
+          const liveTerm = xtermRef.current;
+          if (liveTerm) syncAndAnchorWindowsIme(liveTerm, textarea, imeLastGoodRef);
+          textarea.value = '';
+          textarea.focus({ preventScroll: true });
+        });
+      });
     };
 
     if (opts?.deferFrame) {
@@ -2322,7 +2388,7 @@ function TierTerminalImpl({
     } else {
       run();
     }
-  }, []);
+  }, [cancelWindowsImeRebind, sessionId]);
 
   useEffect(() => {
     return registerFileDropTarget({
@@ -2449,7 +2515,24 @@ function TierTerminalImpl({
   // window-focus-filter absorbs the spurious blur+focus pair from
   // start_dragging (Windows), so this only fires on real alt-tabs.
   useEffect(() => {
-    const unsubscribe = onWindowForeground(() => {
+    // On Windows, release .xterm-helper-textarea when the OS window truly goes
+    // to the background (after window-focus-filter's 100ms settle). That lets
+    // Blink cleanly send TextInputType::NONE to WebView2's TSF bridge while
+    // away, so refocusing on foreground return is always a fresh NONE→TEXT_AREA
+    // association rather than leaving TSF detached at screen (0,0).
+    const unsubscribeBg = onWindowBackground(() => {
+      if (__IS_LINUX__ || !IS_WINDOWS) return;
+      cancelWindowsImeRebind();
+      imeFrozenRef.current = null;
+      const textarea = termRef.current?.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement | null;
+      if (textarea) {
+        textarea.value = '';
+        if (document.activeElement === textarea) {
+          textarea.blur();
+        }
+      }
+    });
+    const unsubscribeFg = onWindowForeground(() => {
       if (!isActiveRef.current) return;
       const term = xtermRef.current;
       if (!term) return;
@@ -2480,8 +2563,11 @@ function TierTerminalImpl({
       // canvas masked if onRender doesn't fire (idle terminal, no dirty rows).
       const fallback = setTimeout(reveal, 180);
     });
-    return unsubscribe;
-  }, [rebindWindowsIme]);
+    return () => {
+      unsubscribeBg();
+      unsubscribeFg();
+    };
+  }, [cancelWindowsImeRebind, rebindWindowsIme]);
 
   // ── Startup splash dismissal ────────────────────────────────────────────
   // Detect real TUI via alternate screen buffer entry (\x1b[?1049h).

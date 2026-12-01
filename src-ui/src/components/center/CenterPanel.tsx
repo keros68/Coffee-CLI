@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { focusTerminal } from '../../lib/focus-registry';
+import { focusTerminal, isImeRebindPending } from '../../lib/focus-registry';
 import { onWindowForeground } from '../../lib/window-focus-filter';
 import { TierTerminal } from './TierTerminal';
 import { ConversationView } from './ConversationView';
@@ -14,6 +14,12 @@ import { MarkdownPreview } from './MarkdownPreview';
 import { getTabOrder, supportsAgentStatus, useAppState, type ToolType } from '../../store/app-state';
 import { isFrostShape } from '../../lib/personalization';
 import { supportsConversationTool } from '../../lib/chat-tools';
+import { getHistorySnapshot, subscribeHistory } from '../../lib/history-cache';
+import { getRenamedSnapshot, subscribeRenamed } from '../../lib/renamed-sessions';
+import { getAutoNamedSnapshot, subscribeAutoNamed } from '../../lib/auto-named-sessions';
+import { getAutoNameEnabledSnapshot, subscribeAutoNameEnabled } from '../../lib/session-autoname';
+import { resolveTabTitle } from '../../lib/tab-title';
+import type { SavedSession } from '../../tauri';
 
 // Dropdown shown when a tool card's folder icon is clicked: the globally
 // recent project folders (any tool that used one) + "Open folder…" last.
@@ -481,6 +487,7 @@ export function CenterPanel() {
   useEffect(() => {
     const enforce = () => {
       setTimeout(() => {
+        if (isImeRebindPending()) return;
         const el = document.activeElement;
         // Any focused INPUT/TEXTAREA is the real target, INCLUDING xterm's
         // .xterm-helper-textarea. Earlier this branch excluded the xterm
@@ -1029,6 +1036,23 @@ export function CenterPanel() {
     });
   }, [hasBg, bgPath]);
 
+  const { sessions: cachedSessions } = useSyncExternalStore(
+    subscribeHistory,
+    getHistorySnapshot,
+    getHistorySnapshot,
+  );
+  const renamedSessions = useSyncExternalStore(subscribeRenamed, getRenamedSnapshot);
+  const autoNamedSessions = useSyncExternalStore(subscribeAutoNamed, getAutoNamedSnapshot);
+  const autoNameOn = useSyncExternalStore(subscribeAutoNameEnabled, getAutoNameEnabledSnapshot);
+  const savedSessionByToken = useMemo(() => {
+    const map = new Map<string, SavedSession>();
+    for (const s of cachedSessions) {
+      if (!s.session_token) continue;
+      map.set(`${s.tool ?? ''}:${s.session_token}`, s);
+    }
+    return map;
+  }, [cachedSessions]);
+
   return (
     <>
       {tabSlot && createPortal(
@@ -1048,11 +1072,20 @@ export function CenterPanel() {
           // when the diff tab is focused (diffTabActive), no terminal tab
           // should show the active highlight (the diff chrome-tab does).
           const isActive = session.id === activeTerminalId && !diffTabActive && !previewTabActive;
-          const { icon, title: baseTitle } = renderTabContent(session, isActive);
-          // Tool's live OSC 0/2 title (Claude Code conversation summary, etc.)
-          // overrides the cwd basename when the tool has set a non-empty one.
-          // Muse inherits its Windows launcher's title; keep the workspace name.
-          const title = session.tool === 'muse' ? baseTitle : session.toolTitle?.trim() || baseTitle;
+          const { icon, title: baseTitle, tooltip: pathTip } = renderTabContent(session, isActive);
+          const savedSession = session.tool && session.resumeToken
+            ? savedSessionByToken.get(`${session.tool}:${session.resumeToken}`)
+            : undefined;
+          const title = resolveTabTitle({
+            tool: session.tool,
+            baseTitle,
+            toolTitle: session.toolTitle,
+            savedSession,
+            renamed: renamedSessions,
+            autoNamed: autoNamedSessions,
+            autoNameOn,
+          });
+          const tabTooltip = title !== baseTitle && pathTip ? `${title}\n${pathTip}` : (pathTip ?? title);
           const showAgentStatus = supportsAgentStatus(session.tool)
             && (session.tool !== 'opencode' || session.agentStatus !== undefined);
           return (
@@ -1062,6 +1095,7 @@ export function CenterPanel() {
               data-tab-id={session.id}
               className={`chrome-tab ${isActive ? 'active' : ''} ${isDragging ? 'dragging' : ''}`}
               style={dragStyle}
+              title={tabTooltip}
               onClick={() => onTabClickGuarded(session.id)}
               onPointerDown={(e) => onTabPointerDown(e, session.id)}
             >

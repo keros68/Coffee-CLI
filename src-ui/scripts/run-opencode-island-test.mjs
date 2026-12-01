@@ -99,7 +99,8 @@ assert.ok(titleCallback);
 const actions = [];
 const callback = vm.runInNewContext(`(${ts.transpileModule(titleCallback.getText(tree), {}).outputText.trim().replace(/;$/, '')})`, {
   tool: 'opencode', sessionId: 'coffee-tab-a', lastTabTitle: undefined, nativeStatus: null,
-  parseOpenCodeTerminalTitle: parse, dispatch: action => actions.push(action),
+  parseOpenCodeTerminalTitle: parse, shouldIgnoreTerminalTitle: (_tool, title) => !title?.trim(),
+  dispatch: action => actions.push(action),
   publishNativeStatus: status => actions.push({ type: 'SET_AGENT_STATUS', id: 'coffee-tab-a', status }),
 });
 callback('CoffeeCLI:OpenCode:v2:working | OC | title');

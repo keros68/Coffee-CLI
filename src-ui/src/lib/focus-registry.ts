@@ -10,6 +10,21 @@
 // call it once. Per-tab cost is zero.
 
 const focusFns = new Map<string, () => void>();
+const imeRebindOwners = new Set<string>();
+
+/**
+ * Mark a terminal session as mid-way through a Windows IME blur→focus rebind.
+ * While any rebind is pending, CenterPanel's global focus enforcer stands down
+ * so it does not refocus the helper textarea before WebView2 commits the blur frame.
+ */
+export function setImeRebindPending(sessionId: string, pending: boolean): void {
+  if (pending) imeRebindOwners.add(sessionId);
+  else imeRebindOwners.delete(sessionId);
+}
+
+export function isImeRebindPending(): boolean {
+  return imeRebindOwners.size > 0;
+}
 
 /**
  * Register a focus function for a terminal session.

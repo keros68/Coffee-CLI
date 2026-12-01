@@ -6,7 +6,7 @@
 // section the row sits in) is computed by the caller and handed in as props:
 // this file only knows how a card looks and which events it emits.
 
-import type { ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 
 export function SessionCard({
   displayName,
@@ -17,6 +17,7 @@ export function SessionCard({
   renameValue,
   isWorking,
   needsAttention,
+  isOpen,
   isActive,
   attentionLabel,
   workingLabel,
@@ -36,6 +37,7 @@ export function SessionCard({
   renameValue: string;
   isWorking?: boolean;
   needsAttention?: boolean;
+  isOpen?: boolean;
   isActive?: boolean;
   attentionLabel?: string;
   workingLabel?: string;
@@ -48,9 +50,22 @@ export function SessionCard({
   onRenameCancel: () => void;
   onHide: () => void;
 }) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const wasActiveRef = useRef(Boolean(isActive));
+
+  useEffect(() => {
+    const activeNow = Boolean(isActive);
+    if (activeNow && !wasActiveRef.current) {
+      cardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+    wasActiveRef.current = activeNow;
+  }, [isActive]);
+
   return (
     <div
-      className={`history-card${isWorking ? ' history-card-working' : ''}${needsAttention ? ' history-card-needs-attention' : ''}${isActive ? ' history-card-active' : ''}`}
+      ref={cardRef}
+      className={`history-card${isWorking ? ' history-card-working' : ''}${needsAttention ? ' history-card-needs-attention' : ''}${isOpen ? ' history-card-open' : ''}${isActive ? ' history-card-active' : ''}`}
+      aria-current={isActive ? 'true' : undefined}
       onClick={onOpen}
       onContextMenu={onContextMenu}
     >
