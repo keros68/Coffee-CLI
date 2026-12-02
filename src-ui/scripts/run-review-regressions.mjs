@@ -356,15 +356,16 @@ console.log('OK: actual tool-card folder selection launches the chosen tool');
 // and a history-card click resumes a real CLI tab.
 {
   const tree = source('components/right/HistoryBoard.tsx');
-  let handler, filter, merge;
+  let handler, filter, merge, liveTabs;
   function visit(node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'handleViewHistory') handler = node.initializer.getText(tree);
     if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'matchedSessions') filter = node.initializer.getText(tree);
     if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'baseSessions') merge = node.initializer.getText(tree);
+    if (ts.isVariableDeclaration(node) && node.name.getText(tree) === 'runningByToken') liveTabs = node.initializer.getText(tree);
     ts.forEachChild(node, visit);
   }
   visit(tree);
-  assert.ok(handler); assert.ok(filter); assert.ok(merge);
+  assert.ok(handler); assert.ok(filter); assert.ok(merge); assert.ok(liveTabs);
   const newest = Date.UTC(2026, 9, 10, 13, 15);
   const nativeSessions = Array.from({ length: 35 }, (_, index) => ({
     id: `native-${index}`, name: `CLI history ${index}`, tool: 'claude', cwd: 'E:\\tmp',
@@ -392,7 +393,54 @@ console.log('OK: actual tool-card folder selection launches the chosen tool');
   });
   click({ id: 'claude-history', tool: 'claude', cwd: 'E:\\tmp', session_token: 'native-resume' });
   assert.deepEqual(actions.map(action => action.type), ['ADD_TERMINAL', 'SET_ACTIVE_TERMINAL']);
-  console.log('OK: mixed timestamps sort newest first and history clicks resume a real CLI tab');
+
+  const liveState = {
+    activeTerminalId: 'agy-1', diffTabActive: false, previewTabActive: false,
+    terminals: [
+      { id: 'agy-1', tool: 'antigravity', resumeToken: 'agy-token-1' },
+      { id: 'agy-2', tool: 'antigravity', resumeToken: 'agy-token-2' },
+      { id: 'kimi', tool: 'kimicode', resumeToken: 'kimi-token' },
+      { id: 'claude', tool: 'claude', resumeToken: 'claude-token' },
+    ],
+  };
+  const buildLiveTabs = () => evaluate(`(${liveTabs})`, {
+    useMemo: callback => callback(), state: liveState,
+    getTabOrder: current => current.terminals.map(term => term.id),
+  });
+  for (const activeId of ['kimi', 'agy-1', 'claude', 'agy-2']) {
+    liveState.activeTerminalId = activeId;
+    const live = buildLiveTabs();
+    for (const term of liveState.terminals) {
+      assert.equal(
+        live.get(`${term.tool}:${term.resumeToken}`).isActive,
+        term.id === activeId,
+        `${activeId}: only the current tab highlights ${term.id}`,
+      );
+    }
+  }
+  liveState.diffTabActive = true;
+  for (const value of buildLiveTabs().values()) {
+    assert.equal(value.isActive, false, 'Diff focus leaves no history card current');
+  }
+
+  const renderCard = vm.runInNewContext(ts.transpileModule(
+    `${declaration('components/right/SessionCard.tsx', 'SessionCard').replace(/^export\s+/, '')}; SessionCard`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } },
+  ).outputText, {
+    useRef: current => ({ current }), useEffect() {},
+    React: { createElement: (type, props) => ({ type, props }) },
+  });
+  const cardProps = {
+    displayName: 'Session', toolIcon: null, metaText: '', hideLabel: 'Delete',
+    isRenaming: false, renameValue: '', onOpen() {}, onContextMenu() {},
+    onRenameChange() {}, onRenameCommit() {}, onRenameCancel() {}, onHide() {},
+  };
+  assert.equal(renderCard({ ...cardProps, isOpen: true }).props.className, 'history-card',
+    'An open background tab has no highlight');
+  const activeCard = renderCard({ ...cardProps, isOpen: true, isActive: true });
+  assert.equal(activeCard.props.className, 'history-card history-card-active');
+  assert.equal(activeCard.props['aria-current'], 'true');
+  console.log('OK: history sorting, resume, and agent-independent current-tab highlighting');
 }
 
 // Every catalog AI CLI must have a shared icon in lib/tool-icons.tsx, and

@@ -17,7 +17,6 @@ export function SessionCard({
   renameValue,
   isWorking,
   needsAttention,
-  isOpen,
   isActive,
   attentionLabel,
   workingLabel,
@@ -37,7 +36,6 @@ export function SessionCard({
   renameValue: string;
   isWorking?: boolean;
   needsAttention?: boolean;
-  isOpen?: boolean;
   isActive?: boolean;
   attentionLabel?: string;
   workingLabel?: string;
@@ -64,7 +62,7 @@ export function SessionCard({
   return (
     <div
       ref={cardRef}
-      className={`history-card${isWorking ? ' history-card-working' : ''}${needsAttention ? ' history-card-needs-attention' : ''}${isOpen ? ' history-card-open' : ''}${isActive ? ' history-card-active' : ''}`}
+      className={`history-card${isWorking ? ' history-card-working' : ''}${needsAttention ? ' history-card-needs-attention' : ''}${isActive ? ' history-card-active' : ''}`}
       aria-current={isActive ? 'true' : undefined}
       onClick={onOpen}
       onContextMenu={onContextMenu}

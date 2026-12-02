@@ -479,33 +479,6 @@
   color: var(--text-1);
 }
 
-.history-card-open:not(.history-card-active) {
-  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
-}
-
-.history-card-open:not(.history-card-active):hover {
-  background: var(--bg-hover);
-}
-
-[data-mode="light"] .history-card-open:not(.history-card-active):hover {
-  background: var(--bg-app);
-}
-
-[data-mode="light"][data-shape="panel"] .history-card-open:not(.history-card-active):hover {
-  background: var(--bg-hover);
-}
-
-.history-card-open:not(.history-card-active)::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: color-mix(in srgb, var(--accent) 42%, transparent);
-}
-
 .history-card-active {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   background: color-mix(in srgb, var(--accent) 14%, var(--bg-hover));
@@ -546,14 +519,6 @@
 
 [data-mode="light"][data-shape="panel"] .history-card-active:hover {
   background: color-mix(in srgb, var(--accent) 17%, var(--bg-hover));
-}
-
-:is([data-shape="glass"], [data-shape="carbon"], [data-shape="monogram"]) .panel-left .history-card-open:not(.history-card-active) {
-  background: color-mix(in srgb, var(--bg-hover) 50%, transparent) !important;
-}
-
-:is([data-shape="glass"], [data-shape="carbon"], [data-shape="monogram"]) .panel-left .history-card-open:not(.history-card-active):hover {
-  background: var(--bg-hover) !important;
 }
 
 :is([data-shape="glass"], [data-shape="carbon"], [data-shape="monogram"]) .panel-left .history-card-active {

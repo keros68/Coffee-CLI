@@ -505,7 +505,6 @@ export function HistoryBoard() {
         renameValue={renameValue}
         isWorking={live?.isWorking}
         needsAttention={live?.needsAttention}
-        isOpen={Boolean(live)}
         isActive={live?.isActive}
         attentionLabel={t('session.needs_attention') || 'Waiting for you'}
         workingLabel={t('session.working') || 'Working'}
