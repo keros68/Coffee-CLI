@@ -137,4 +137,47 @@ assert.deepEqual(await resolve(cwd, ['x/y.ts']), [null], 'a backend failure link
     'workspace file-menu clicks cannot bubble to the file row');
 }
 
-console.log('terminal path links and file-menu click ordering: all tests passed');
+// xterm forwards every mouse button to ILink.activate. Execute the actual
+// production callbacks to prove only the primary button opens a link.
+{
+  const tierUrl = fileURLToPath(new URL('../src/components/center/TierTerminal.tsx', import.meta.url));
+  const tierTree = ts.createSourceFile(tierUrl, readFileSync(tierUrl, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const activations = [];
+  function visitTier(node) {
+    if (ts.isPropertyAssignment(node) && node.name.getText(tierTree) === 'activate'
+      && ts.isArrowFunction(node.initializer)) {
+      activations.push(node.initializer);
+    }
+    ts.forEachChild(node, visitTier);
+  }
+  visitTier(tierTree);
+  assert.equal(activations.length, 3, 'OSC 8, file-path, and URL activations are covered');
+
+  const expectedTargets = [
+    'https://example.com/osc8',
+    'D:\\work\\coffeecli-up\\README.md',
+    'https://example.com/plain',
+  ];
+  for (const [index, activation] of activations.entries()) {
+    const opened = [];
+    const activate = runInNewContext(
+      ts.transpileModule(`(${activation.getText(tierTree)})`, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022 },
+      }).outputText,
+      {
+        commands: { openUrl: target => { opened.push(target); return Promise.resolve(); } },
+        parseOsc8Link: uri => ({ target: uri, localPath: null }),
+        absolute: expectedTargets[1],
+        raw: expectedTargets[2],
+      },
+    );
+    activate({ button: 2 }, expectedTargets[0]);
+    assert.equal(opened.length, 0, `activation ${index + 1} ignores the right button`);
+    activate({ button: 1 }, expectedTargets[0]);
+    assert.equal(opened.length, 0, `activation ${index + 1} ignores the middle button`);
+    activate({ button: 0 }, expectedTargets[0]);
+    assert.deepEqual(opened, [expectedTargets[index]], `activation ${index + 1} still opens on the primary button`);
+  }
+}
+
+console.log('terminal path links, file-menu click ordering, and link mouse buttons: all tests passed');

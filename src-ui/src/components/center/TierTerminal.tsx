@@ -590,7 +590,8 @@ function TierTerminalImpl({
       // disk, and falls back to visible text when the URI is broken.
       linkHandler: {
         allowNonHttpProtocols: false,
-        activate: (_event, uri) => {
+        activate: (event, uri) => {
+          if (event.button !== 0) return;
           const parsed = parseOsc8Link(uri);
           if (!parsed || parsed.localPath) return;
           commands.openUrl(parsed.target).catch(() => {});
@@ -1539,7 +1540,8 @@ function TierTerminalImpl({
             leave: () => {
               if (hoveredPathRef.current === absolute) hoveredPathRef.current = null;
             },
-            activate: () => {
+            activate: (event) => {
+              if (event.button !== 0) return;
               commands.openUrl(absolute).catch(() => {});
             },
           };
@@ -1557,7 +1559,8 @@ function TierTerminalImpl({
           links.push({
             range,
             text: raw,
-            activate: () => {
+            activate: (event) => {
+              if (event.button !== 0) return;
               commands.openUrl(raw).catch(() => {});
             },
           });
