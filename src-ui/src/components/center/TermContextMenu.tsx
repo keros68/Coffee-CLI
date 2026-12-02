@@ -56,15 +56,16 @@ export function TermContextMenu({ menu, onClose, onCopy, onPaste, onSelectAll, o
   const top = Math.max(4, Math.min(menu.y, window.innerHeight - height));
 
   return createPortal(
-    <div ref={ref} className="term-ctx-menu" style={{ left, top }}>
+    <div ref={ref} className="term-ctx-menu" style={{ left, top }} onClick={event => event.stopPropagation()}>
       {path && fileActions.map(([label, run]) => (
         <button
           key={label}
           type="button"
           className="term-ctx-item"
           title={path}
-          onMouseDown={(event) => {
+          onClick={(event) => {
             event.preventDefault();
+            event.stopPropagation();
             run?.(path);
           }}
         >

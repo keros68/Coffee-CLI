@@ -172,7 +172,7 @@ export function ContextMenu({ menu, onClose }: { menu: CtxMenuState; onClose: ()
   };
 
   return createPortal(
-    <div className="ctx-menu" ref={menuRef} style={style}>
+    <div className="ctx-menu" ref={menuRef} style={style} onClick={event => event.stopPropagation()}>
       {canPreviewMarkdown && (
         <button className="ctx-menu-item" onClick={handlePreviewMarkdown}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

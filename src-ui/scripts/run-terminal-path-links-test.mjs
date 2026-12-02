@@ -91,4 +91,50 @@ assert.deepEqual(calls.at(-1), ['README.md'], 'duplicates are looked up once');
 commands.resolveExistingPaths = async () => { throw new Error('offline'); };
 assert.deepEqual(await resolve(cwd, ['x/y.ts']), [null], 'a backend failure links nothing');
 
-console.log('terminal path links: all tests passed');
+// File actions run after the complete click, not on mousedown. Closing the
+// portal on mousedown can let the same gesture activate the xterm link below.
+{
+  const menuUrl = fileURLToPath(new URL('../src/components/center/TermContextMenu.tsx', import.meta.url));
+  const menuTree = ts.createSourceFile(menuUrl, readFileSync(menuUrl, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let fileActionButton;
+  function visitMenu(node) {
+    if (ts.isJsxOpeningElement(node) && node.tagName.getText(menuTree) === 'button'
+      && node.attributes.properties.some(attribute => ts.isJsxAttribute(attribute)
+        && attribute.name.getText(menuTree) === 'title'
+        && attribute.initializer?.getText(menuTree) === '{path}')) {
+      fileActionButton = node;
+    }
+    ts.forEachChild(node, visitMenu);
+  }
+  visitMenu(menuTree);
+  assert.ok(fileActionButton, 'file action button exists');
+  const attributes = fileActionButton.attributes.properties
+    .filter(ts.isJsxAttribute)
+    .map(attribute => attribute.name.getText(menuTree));
+  assert.ok(attributes.includes('onClick'), 'file actions use click');
+  assert.ok(!attributes.includes('onMouseDown'), 'file actions never close the menu on mousedown');
+  const click = fileActionButton.attributes.properties.find(attribute =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(menuTree) === 'onClick');
+  assert.match(click.getText(menuTree), /event\.stopPropagation\(\)/, 'the action cannot bubble into another open action');
+
+  const explorerUrl = fileURLToPath(new URL('../src/components/left/Explorer.tsx', import.meta.url));
+  const explorerTree = ts.createSourceFile(explorerUrl, readFileSync(explorerUrl, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let explorerMenu;
+  function visitExplorer(node) {
+    if (ts.isJsxOpeningElement(node) && node.tagName.getText(explorerTree) === 'div'
+      && node.attributes.properties.some(attribute => ts.isJsxAttribute(attribute)
+        && attribute.name.getText(explorerTree) === 'className'
+        && attribute.initializer?.getText(explorerTree) === '"ctx-menu"')) {
+      explorerMenu = node;
+    }
+    ts.forEachChild(node, visitExplorer);
+  }
+  visitExplorer(explorerTree);
+  assert.ok(explorerMenu);
+  const guard = explorerMenu.attributes.properties.find(attribute =>
+    ts.isJsxAttribute(attribute) && attribute.name.getText(explorerTree) === 'onClick');
+  assert.match(guard?.getText(explorerTree) ?? '', /event\.stopPropagation\(\)/,
+    'workspace file-menu clicks cannot bubble to the file row');
+}
+
+console.log('terminal path links and file-menu click ordering: all tests passed');
