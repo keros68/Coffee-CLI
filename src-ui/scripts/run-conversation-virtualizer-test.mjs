@@ -45,14 +45,16 @@ const flush = () => { while (frames.length) frames.shift()(); };
 flush();
 const visibleRange = state[1];
 assert.ok(visibleRange.start > 0 && visibleRange.end > visibleRange.start);
-scroll.clientHeight = 0;
-scroll.scrollTop = 0;
-resize(); flush();
-assert.equal(state[1], visibleRange, 'hiding a tab preserves its rendered message range');
-scroll.clientHeight = 600;
-scroll.scrollTop = 5000;
-resize(); flush();
-assert.equal(state[1], visibleRange, 'revealing at the same position does not rebuild the rows');
+for (let cycle = 0; cycle < 8; cycle += 1) {
+  scroll.clientHeight = 0;
+  scroll.scrollTop = 0;
+  resize(); flush();
+  assert.equal(state[1], visibleRange, 'hiding a tab preserves its rendered message range');
+  scroll.clientHeight = 600;
+  resize(); flush();
+  assert.equal(scroll.scrollTop, 5000, 'revealing restores the last visible scroll position');
+  assert.equal(state[1], visibleRange, 'revealing at the same position does not rebuild the rows');
+}
 scroll.scrollTop = 6000;
 listeners.get('scroll')(); flush();
 assert.ok(state[1].start > visibleRange.start, 'visible scrolling still updates the message range');

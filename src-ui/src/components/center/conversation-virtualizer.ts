@@ -64,6 +64,8 @@ export function useConversationVirtualizer(
   const pendingHeightsRef = useRef(new Map<string, number>());
   const measureFrameRef = useRef<number | null>(null);
   const scrollFrameRef = useRef<number | null>(null);
+  const lastVisibleScrollTopRef = useRef(0);
+  const hiddenRef = useRef(false);
   const [range, setRange] = useState<VirtualRange>({ start: 0, end: 0 });
 
   const metrics = useMemo<VirtualMetrics>(() => {
@@ -84,14 +86,26 @@ export function useConversationVirtualizer(
     scrollFrameRef.current = null;
     const scroll = scrollRef.current;
     if (!scroll || messages.length === 0) {
+      lastVisibleScrollTopRef.current = 0;
+      hiddenRef.current = false;
       setRange(current => current.start === 0 && current.end === 0
         ? current
         : { start: 0, end: 0 });
       return;
     }
     // display:none reports a zero viewport and scrollTop. Keep the last visible
-    // rows mounted so switching back doesn't rebuild the list from its start.
-    if (scroll.clientHeight === 0) return;
+    // rows and offset so switching back rebuilds neither from the list start.
+    if (scroll.clientHeight === 0) {
+      hiddenRef.current = true;
+      return;
+    }
+    if (hiddenRef.current) {
+      hiddenRef.current = false;
+      if (scroll.scrollTop === 0 && lastVisibleScrollTopRef.current > 0) {
+        scroll.scrollTop = lastVisibleScrollTopRef.current;
+      }
+    }
+    lastVisibleScrollTopRef.current = scroll.scrollTop;
     const viewportTop = Math.max(0, scroll.scrollTop - THREAD_TOP_PADDING_PX);
     const start = indexAtOffset(metrics.offsets, Math.max(0, viewportTop - OVERSCAN_PX));
     const end = Math.min(
